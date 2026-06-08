@@ -1,0 +1,277 @@
+version: "3.9"
+
+# ╔══════════════════════════════════════════════════════════════╗
+#  ONLINE FOOD ORDERING SYSTEM — Docker Compose
+#  Services:  API Gateway, User, Restaurant, Order,
+#             Delivery, Notification, Frontend
+#  DBs:       MongoDB ×3, PostgreSQL, Redis
+#
+#  Usage:
+#    docker-compose up --build          → start everything
+#    docker-compose up --build -d       → detached / background
+#    docker-compose logs -f order-service
+#    docker-compose down -v             → stop + wipe volumes
+# ╚══════════════════════════════════════════════════════════════╝
+
+networks:
+  food-net:
+    driver: bridge
+
+volumes:
+  mongo-users-data:
+  mongo-orders-data:
+  mongo-delivery-data:
+  postgres-data:
+  redis-data:
+
+services:
+
+  # ══════════════════════════════════════
+  #  DATABASES
+  # ══════════════════════════════════════
+
+  mongo-users:
+    image: mongo:7
+    container_name: mongo-users
+    restart: unless-stopped
+    volumes:
+      - mongo-users-data:/data/db
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mongo-orders:
+    image: mongo:7
+    container_name: mongo-orders
+    restart: unless-stopped
+    volumes:
+      - mongo-orders-data:/data/db
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mongo-delivery:
+    image: mongo:7
+    container_name: mongo-delivery
+    restart: unless-stopped
+    volumes:
+      - mongo-delivery-data:/data/db
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       restaurantsdb
+      POSTGRES_USER:     postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d restaurantsdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # ══════════════════════════════════════
+  #  MICROSERVICES
+  # ══════════════════════════════════════
+
+  user-service:
+    build:
+      context: ./backend/user-service
+    container_name: user-service
+    restart: unless-stopped
+    environment:
+      PORT:      3001
+      MONGO_URI: mongodb://mongo-users:27017/usersdb
+      JWT_SECRET: food_order_super_secret_2024
+    depends_on:
+      mongo-users:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  restaurant-service:
+    build:
+      context: ./backend/restaurant-service
+    container_name: restaurant-service
+    restart: unless-stopped
+    environment:
+      PORT:        3002
+      DB_HOST:     postgres
+      DB_NAME:     restaurantsdb
+      DB_USER:     postgres
+      DB_PASSWORD: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+  order-service:
+    build:
+      context: ./backend/order-service
+    container_name: order-service
+    restart: unless-stopped
+    environment:
+      PORT:                   3003
+      MONGO_URI:              mongodb://mongo-orders:27017/ordersdb
+      REDIS_URL:              redis://redis:6379
+      JWT_SECRET:             food_order_super_secret_2024
+      RESTAURANT_SERVICE_URL: http://restaurant-service:3002
+    depends_on:
+      mongo-orders:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3003/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  delivery-service:
+    build:
+      context: ./backend/delivery-service
+    container_name: delivery-service
+    restart: unless-stopped
+    environment:
+      PORT:      3004
+      MONGO_URI: mongodb://mongo-delivery:27017/deliverydb
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      mongo-delivery:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3004/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  notification-service:
+    build:
+      context: ./backend/notification-service
+    container_name: notification-service
+    restart: unless-stopped
+    environment:
+      PORT:      3005
+      REDIS_URL: redis://redis:6379
+      SMTP_HOST: ${SMTP_HOST:-smtp.ethereal.email}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-test@ethereal.email}
+      SMTP_PASS: ${SMTP_PASS:-testpassword}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ══════════════════════════════════════
+  #  API GATEWAY  (single external entry)
+  # ══════════════════════════════════════
+
+  api-gateway:
+    build:
+      context: ./backend/api-gateway
+    container_name: api-gateway
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT:                     3000
+      JWT_SECRET:               food_order_super_secret_2024
+      USER_SERVICE_URL:         http://user-service:3001
+      RESTAURANT_SERVICE_URL:   http://restaurant-service:3002
+      ORDER_SERVICE_URL:        http://order-service:3003
+      DELIVERY_SERVICE_URL:     http://delivery-service:3004
+      NOTIFICATION_SERVICE_URL: http://notification-service:3005
+    depends_on:
+      user-service:
+        condition: service_healthy
+      restaurant-service:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+      delivery-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    networks: [food-net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ══════════════════════════════════════
+  #  FRONTEND
+  # ══════════════════════════════════════
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://16.16.210.200:3000
+    container_name: frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    networks: [food-net]
